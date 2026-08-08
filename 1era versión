@@ -1,0 +1,182 @@
+// Proyecto No1
+//*****************************************/
+//Universidad del Valle de Guatemala 
+//BE3029 - ELectrónica Digital 2
+//Pablo Gómez - 24412
+//*****************************************/
+
+#include <Arduino.h>
+#include "driver/ledc.h"
+
+// ==========================================
+// PIN CONFIGURACION
+// ==========================================
+const int pinBoton      = 23; // GPIO 23 para el Pushbutton de inspección
+const int pinAnalogLM35 = 34; // GPIO 34 (ADC1_6) para el sensor LM35
+
+// Pines LED RGB
+const int pinRed        = 18; // GPIO 18 para LED Rojo
+const int pinGreen      = 5;  // GPIO 5 para LED Verde
+const int pinBlue       = 19; // GPIO 19 para LED Azul
+
+// Pin Servomotor
+const int pinServo      = 4;  // GPIO 4 para Servo Motor
+
+// ==========================================
+// PWM / LEDC CONFIGURACION
+// ==========================================
+// Canales PWM para LED RGB
+const int channelRed     = 0;
+const int channelGreen   = 1;
+const int channelBlue    = 2;
+const int freqRgb        = 5000; // 5 kHz
+const int resolutionRgb  = 8;    // 8 bits (0 - 255)
+
+// Canal PWM para Servomotor
+const int channelServo   = 3;
+const int freqServo      = 50;   // 50 Hz (20 ms de periodo)
+const int resolutionServo = 12;  // 12 bits (0 - 4095)
+
+// ==========================================
+//CALIBRACION PARA EL SERVO
+const int servoMinDuty = 102; // ~0.5 ms pulse (0°)
+const int servoMaxDuty = 512; // ~2.5 ms pulse (180°)
+
+// ==========================================
+// LM35 & FILTROS PARA VARIABLES
+double adcRaw = 0.0;
+double adcFiltrado = 0.0;
+double alpha = 0.05;
+float temperaturaC = 0.0;
+
+// Estado del Botón
+int estadoBotonAnterior = HIGH;
+
+// ==========================================
+//PROTOTIPO DE FUNCIONES 
+// ==========================================
+void configurarLEDC();
+void moverServoGrados(int channel, int grados);
+float leerTemperaturaLM35();
+void establecerColorRGB(uint8_t red, uint8_t green, uint8_t blue);
+void evaluarEstadoTermico(float temp);
+
+// ==========================================
+// SETUP
+// ==========================================
+void setup() {
+  Serial.begin(115200);
+
+  // Configuración del botón con resistencia Pull-Up interna
+  pinMode(pinBoton, INPUT_PULLUP);
+
+  // 1. Configuración de ADC (Resolución y Atenuación)
+  analogSetWidth(12); // 12-bit resolution (0 - 4095)
+  analogSetPinAttenuation(pinAnalogLM35, ADC_11db); // Rango ~150mV a 2450mV
+
+  // 2. Configuración de PWMs (RGB y Servo)
+  configurarLEDC();
+
+  // Valor inicial filtrado
+  adcRaw = analogReadMilliVolts(pinAnalogLM35);
+  adcFiltrado = adcRaw;
+
+  Serial.println("Sistema de monitoreo iniciado. Presione el botón para evaluar.");
+}
+
+// ==========================================
+// MAIN LOOP
+// ==========================================
+void loop() {
+  int estadoBotonLectura = digitalRead(pinBoton);
+
+  // Detección de flanco de bajada (al presionar el botón)
+  if (estadoBotonAnterior == HIGH && estadoBotonLectura == LOW) {
+    delay(50); // Debounce
+    if (digitalRead(pinBoton) == LOW) {
+      
+      // 1. Adquisición del sensor LM35 filtrado con EMA
+      temperaturaC = leerTemperaturaLM35();
+
+      // 2. Evaluación de temperatura y control de actuadores (RGB y Servo)
+      evaluarEstadoTermico(temperaturaC);
+    }
+  }
+
+  estadoBotonAnterior = estadoBotonLectura;
+}
+
+
+void configurarLEDC() {
+  // Configuración Canales LED RGB
+  ledcSetup(channelRed, freqRgb, resolutionRgb);
+  ledcAttachPin(pinRed, channelRed);
+
+  ledcSetup(channelGreen, freqRgb, resolutionRgb);
+  ledcAttachPin(pinGreen, channelGreen);
+
+  ledcSetup(channelBlue, freqRgb, resolutionRgb);
+  ledcAttachPin(pinBlue, channelBlue);
+
+  // Configuración Canal Servomotor
+  ledcSetup(channelServo, freqServo, resolutionServo);
+  ledcAttachPin(pinServo, channelServo);
+}
+
+
+void establecerColorRGB(uint8_t red, uint8_t green, uint8_t blue) {
+  ledcWrite(channelRed, red);
+  ledcWrite(channelGreen, green);
+  ledcWrite(channelBlue, blue);
+}
+
+
+void moverServoGrados(int channel, int grados) {
+  int dutyCycle = map(grados, 0, 180, servoMinDuty, servoMaxDuty);
+  ledcWrite(channel, dutyCycle);
+}
+
+
+float leerTemperaturaLM35() {
+  adcRaw = analogReadMilliVolts(pinAnalogLM35);
+
+  // Ecuación del Filtro EMA LPF: S(t) = alpha * Y(t) + (1 - alpha) * S(t-1)
+  adcFiltrado = (alpha * adcRaw) + ((1.0 - alpha) * adcFiltrado);
+
+  // Factor de escala LM35: 10 mV / °C
+  float temp = adcFiltrado / 10.0;
+  return temp;
+}
+
+
+//Evalúa el rango térmico según la Tabla 1 del proyecto
+void evaluarEstadoTermico(float temp) {
+  Serial.print("Inspección -> Temp Medida: ");
+  Serial.print(temp);
+  Serial.print(" °C | Estado: ");
+
+  if (temp < 23.0) {
+    // Riesgo por frío: LED Azul | Compuerta Cerrada (0°)
+    Serial.println("Riesgo por frio");
+    establecerColorRGB(0, 0, 255); // Azul
+    moverServoGrados(channelServo, 0);
+
+  } else if (temp >= 23.0 && temp < 25.0) {
+    // Rango seguro: LED Verde | Compuerta Medio (45°)
+    Serial.println("Rango seguro");
+    establecerColorRGB(0, 255, 0); // Verde
+    moverServoGrados(channelServo, 45);
+
+  } else if (temp >= 25.0 && temp < 27.0) {
+    // Cerca del límite: LED Amarillo | Compuerta Medio (45°)
+    Serial.println("Cerca del limite");
+    establecerColorRGB(255, 255, 0); // Amarillo (Rojo + Verde)
+    moverServoGrados(channelServo, 45);
+
+  } else {
+    // Riesgo por calor (temp >= 27.0): LED Rojo | Compuerta Abierta (90°)
+    Serial.println("Riesgo por calor");
+    establecerColorRGB(255, 0, 0); // Rojo
+    moverServoGrados(channelServo, 90);
+  }
+}
