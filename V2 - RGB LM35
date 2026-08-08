@@ -1,0 +1,107 @@
+// Proyecto No1 v2
+//*****************************************/
+//Universidad del Valle de Guatemala 
+//BE3029 - ELectrónica Digital 2
+//Pablo Gómez - 24412
+//*****************************************/
+
+
+#include <Arduino.h>
+#include "driver/ledc.h"
+
+#define ADC_VREF_mV 3300.0
+#define ADC_RESOLUTION 4096.0
+
+const int pinBoton      = 23; 
+const int pinAnalogLM35 = 34; 
+
+const int pinRed        = 5; 
+const int pinGreen      = 18;  
+const int pinBlue       = 19; 
+
+const int channelRed     = 0;
+const int channelGreen   = 1;
+const int channelBlue    = 2;
+const int freqRgb        = 5000; 
+const int resolutionRgb  = 8;    
+
+int estadoBotonAnterior = HIGH;
+
+void configurarLEDC();
+float leerTemperaturaLM35();
+void establecerColorRGB(uint8_t red, uint8_t green, uint8_t blue);
+void evaluarEstadoTermico(float temp);
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(pinBoton, INPUT_PULLUP);
+
+  analogSetWidth(12); 
+  
+  configurarLEDC();
+
+  Serial.println("Prueba LM35 con formula de foro + RGB lista. Presione el boton.");
+}
+
+void loop() {
+  int estadoBotonLectura = digitalRead(pinBoton);
+
+  if (estadoBotonAnterior == HIGH && estadoBotonLectura == LOW) {
+    float tempC = leerTemperaturaLM35();
+    evaluarEstadoTermico(tempC);
+  }
+
+  estadoBotonAnterior = estadoBotonLectura;
+}
+
+void configurarLEDC() {
+  ledcSetup(channelRed, freqRgb, resolutionRgb);
+  ledcAttachPin(pinRed, channelRed);
+
+  ledcSetup(channelGreen, freqRgb, resolutionRgb);
+  ledcAttachPin(pinGreen, channelGreen);
+
+  ledcSetup(channelBlue, freqRgb, resolutionRgb);
+  ledcAttachPin(pinBlue, channelBlue);
+}
+
+void establecerColorRGB(uint8_t red, uint8_t green, uint8_t blue) {
+  ledcWrite(channelRed, red);
+  ledcWrite(channelGreen, green);
+  ledcWrite(channelBlue, blue);
+}
+
+float leerTemperaturaLM35() {
+  int adcVal = analogRead(pinAnalogLM35);
+  float milliVolt = adcVal * (ADC_VREF_mV / ADC_RESOLUTION);
+  float tempC = milliVolt / 10.0;
+  return tempC;
+}
+
+void evaluarEstadoTermico(float temp) {
+  float tempF = (temp * 9.0 / 5.0) + 32.0;
+
+  Serial.print("Temp: ");
+  Serial.print(temp);
+  Serial.print(" °C | ");
+  Serial.print(tempF);
+  Serial.print(" °F | Estado: ");
+
+  if (temp < 23.0) {
+    Serial.println("Riesgo por frio");
+    establecerColorRGB(0, 0, 255); 
+
+  } else if (temp >= 23.0 && temp < 25.0) {
+    Serial.println("Rango seguro");
+    establecerColorRGB(0, 128, 0); 
+
+  } else if (temp >= 25.0 && temp < 27.0) {
+    Serial.println("Cerca del limite");
+    establecerColorRGB(255, 60, 0); 
+
+  } else {
+    Serial.println("Riesgo por calor");
+    establecerColorRGB(255, 0, 0); 
+  }
+}
