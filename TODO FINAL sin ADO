@@ -1,0 +1,303 @@
+//******************************************/
+//Universidad del Valle de Guatemala 
+//BE3029 - Electrónica Digital 2
+//Pablo Gómez - 24412
+//Proyecto No1 - Version 4 (Multiplexado Integrado)
+//******************************************/
+
+//******************************************/
+// Librerias
+//******************************************/
+#include <Arduino.h>
+#include <stdint.h>
+#include "driver/ledc.h"
+
+//******************************************/
+// Definiciones
+//******************************************/
+#define ADC_VREF_mV 3300.0
+#define ADC_RESOLUTION 4096.0
+
+// Asignacion de Pines de Entrada y Salida Generales
+const int pinAnalogLM35 = 34; // D34 (LM35)
+const int pinBoton      = 32; // D32 (Pushbutton)
+
+// LED RGB
+const int pinRed        = 12; // D12 (Rojo)
+const int pinGreen      = 26; // D26 (Verde)
+const int pinBlue       = 25; // D25 (Azul)
+
+// Servomotor
+const int pinServo      = 13; // D13 (Servomotor)
+
+// Control Habilitadores de Displays (Ánodo Común)
+const int pinDisp1      = 15; // D15 (Decenas)
+const int pinDisp2      = 4;  // D4  (Unidades)
+const int pinDisp3      = 18; // D18 (Decimales)
+
+// Bus de Segmentos (a, b, c, d, e, f, g)
+const int pinSegA       = 23; // D23
+const int pinSegB       = 27; // D27 - Compartido seguro
+const int pinSegC       = 19; // D19
+const int pinSegD       = 21; // D21
+const int pinSegE       = 22; // D22
+const int pinSegF       = 33; // D33
+const int pinSegG       = 14; // D14
+
+// Canales PWM (LEDC)
+const int chRed          = 0;
+const int chGreen        = 1;
+const int chBlue         = 2;
+const int freqRgb        = 5000; 
+const int resolutionRgb  = 8;    
+
+const int chServo        = 3;
+const int freqServo      = 50;   
+const int resolutionServo = 12;  
+
+const int servoMinDuty   = 102; 
+const int servoMaxDuty   = 512; 
+
+// Arreglos de control para el Display de 7 Segmentos
+const int pinesSegmentos[7] = {pinSegA, pinSegB, pinSegC, pinSegD, pinSegE, pinSegF, pinSegG};
+
+// Matriz de patrones para Ánodo Común (0 = Encendido, 1 = Apagado)
+const int tabla7Seg[10][7] = {
+  {0, 0, 0, 0, 0, 0, 1}, // 0
+  {1, 0, 0, 1, 1, 1, 1}, // 1
+  {0, 0, 1, 0, 0, 1, 0}, // 2
+  {0, 0, 0, 0, 1, 1, 0}, // 3
+  {1, 0, 0, 1, 1, 0, 0}, // 4
+  {0, 1, 0, 0, 1, 0, 0}, // 5
+  {0, 1, 0, 0, 0, 0, 0}, // 6
+  {0, 0, 0, 1, 1, 1, 1}, // 7
+  {0, 0, 0, 0, 0, 0, 0}, // 8
+  {0, 0, 0, 0, 1, 0, 0}  // 9
+};
+
+//******************************************/
+// Prototipos de funciones
+//******************************************/
+void configurarLEDC();
+void configurarTimer();
+void moverServoGrados(int ch, int grados);
+float leerTemperaturaLM35();
+void establecerColorRGB(uint8_t red, uint8_t green, uint8_t blue);
+void evaluarEstadoTermico(float temp);
+void actualizarDigitosDisplay(float temp);
+void desplegarNumero(int numero);
+
+//******************************************/
+// Variables globales
+//******************************************/
+double adcRaw = 0.0;
+double adcFiltrado = 0.0;
+double alpha = 0.05; 
+
+int estadoBotonAnterior = 1; // Usando int en lugar de bool (1 = HIGH)
+
+// Variables de almacenamiento para dígitos del multiplexado
+volatile int digitoDecenas   = 0;
+volatile int digitoUnidades  = 0;
+volatile int digitoDecimales = 0;
+volatile int digitoActual    = 0;
+
+// Timer de hardware
+hw_timer_t *timerMultiplex = NULL;
+
+//******************************************/
+// ISRs Rutinas de Interrupcion
+//******************************************/
+void IRAM_ATTR ISR_Multiplexado() {
+  // Apagar todos los displays antes de cambiar de segmento (Evita efecto fantasma)
+  digitalWrite(pinDisp1, LOW);
+  digitalWrite(pinDisp2, LOW);
+  digitalWrite(pinDisp3, LOW);
+
+  // Conmutación de displays por tiempo
+  if (digitoActual == 0) {
+    desplegarNumero(digitoDecenas);
+    digitalWrite(pinDisp1, HIGH); // Activar Display 1
+    digitoActual = 1;
+
+  } else if (digitoActual == 1) {
+    desplegarNumero(digitoUnidades);
+    digitalWrite(pinDisp2, HIGH); // Activar Display 2 (El punto decimal físico está a GND aquí)
+    digitoActual = 2;
+
+  } else if (digitoActual == 2) {
+    desplegarNumero(digitoDecimales);
+    digitalWrite(pinDisp3, HIGH); // Activar Display 3
+    digitoActual = 0;
+  }
+}
+
+//******************************************/
+// Configuracion
+//******************************************/
+void setup() {
+  Serial.begin(115200);
+
+  // Configuracion de entradas y salidas digitales
+  pinMode(pinBoton, INPUT_PULLUP);
+
+  pinMode(pinDisp1, OUTPUT);
+  pinMode(pinDisp2, OUTPUT);
+  pinMode(pinDisp3, OUTPUT);
+
+  digitalWrite(pinDisp1, LOW);
+  digitalWrite(pinDisp2, LOW);
+  digitalWrite(pinDisp3, LOW);
+
+  for (int i = 0; i < 7; i++) {
+    pinMode(pinesSegmentos[i], OUTPUT);
+    digitalWrite(pinesSegmentos[i], HIGH); // Apagados por defecto
+  }
+
+  analogSetWidth(12); 
+  
+  configurarLEDC();
+
+  // Lectura e inicializacion del filtro para el LM35
+  int adcValInicial = analogRead(pinAnalogLM35);
+  adcRaw = adcValInicial * (ADC_VREF_mV / ADC_RESOLUTION);
+  adcFiltrado = adcRaw;
+
+  // Inicialización de dígitos al arrancar
+  float tempInicial = adcFiltrado / 10.0;
+  actualizarDigitosDisplay(tempInicial);
+
+  // Inicialización del Timer para el Multiplexado
+  configurarTimer();
+
+  Serial.println("Sistema inicializado correctamente con Multiplexado por Timer.");
+}
+
+//******************************************/
+// Loop Principal
+//******************************************/
+void loop() {
+  int estadoBotonLectura = digitalRead(pinBoton);
+
+  // Evaluacion por flanco de bajada al presionar el boton (PULLUP)
+  if (estadoBotonAnterior == 1 && estadoBotonLectura == 0) {
+    float tempC = leerTemperaturaLM35();
+    actualizarDigitosDisplay(tempC);
+    evaluarEstadoTermico(tempC);
+  }
+
+  estadoBotonAnterior = estadoBotonLectura;
+}
+
+//******************************************/
+// Otras funciones
+//******************************************/
+void configurarLEDC() {
+  ledcSetup(chRed, freqRgb, resolutionRgb);
+  ledcAttachPin(pinRed, chRed);
+
+  ledcSetup(chGreen, freqRgb, resolutionRgb);
+  ledcAttachPin(pinGreen, chGreen);
+
+  ledcSetup(chBlue, freqRgb, resolutionRgb);
+  ledcAttachPin(pinBlue, chBlue);
+
+  ledcSetup(chServo, freqServo, resolutionServo);
+  ledcAttachPin(pinServo, chServo);
+}
+
+void configurarTimer() {
+  // Timer 0, prescaler de 80 -> 1 MHz (1 tick = 1 microsegundo)
+  timerMultiplex = timerBegin(0, 80, true);
+  timerAttachInterrupt(timerMultiplex, &ISR_Multiplexado, true);
+  // Interrupción cada 2000 us (2 ms) = 500 Hz globales / 166 Hz por display (Sin parpadeos)
+  timerAlarmWrite(timerMultiplex, 2000, true);
+  timerAlarmEnable(timerMultiplex);
+}
+
+void establecerColorRGB(uint8_t red, uint8_t green, uint8_t blue) {
+  ledcWrite(chRed, red);
+  ledcWrite(chGreen, green);
+  ledcWrite(chBlue, blue);
+}
+
+void moverServoGrados(int ch, int grados) {
+  int dutyCycle = map(grados, 0, 180, servoMinDuty, servoMaxDuty);
+  ledcWrite(ch, dutyCycle);
+}
+
+float leerTemperaturaLM35() {
+  int adcVal = analogRead(pinAnalogLM35);
+  adcRaw = adcVal * (ADC_VREF_mV / ADC_RESOLUTION);
+
+  adcFiltrado = (alpha * adcRaw) + ((1.0 - alpha) * adcFiltrado);
+
+  float tempC = adcFiltrado / 10.0;
+  return tempC;
+}
+
+void descomposicionTemperatura(float temp, int *decenas, int *unidades, int *decimales) {
+  int tempEntera = (int)(temp * 10.0); // Convertir ej. 25.4 a 254
+  
+  if (tempEntera < 0) {
+    tempEntera = 0;
+  }
+
+  *decenas   = (tempEntera / 100) % 10;
+  *unidades  = (tempEntera / 10) % 10;
+  *decimales = tempEntera % 10;
+}
+
+void actualizarDigitosDisplay(float temp) {
+  int dec = 0;
+  int uni = 0;
+  int dcm = 0;
+
+  descomposicionTemperatura(temp, &dec, &uni, &dcm);
+
+  // Actualización de variables compartidas con la ISR
+  digitoDecenas   = dec;
+  digitoUnidades  = uni;
+  digitoDecimales = dcm;
+}
+
+void desplegarNumero(int numero) {
+  if (numero < 0 || numero > 9) {
+    numero = 0;
+  }
+
+  for (int i = 0; i < 7; i++) {
+    digitalWrite(pinesSegmentos[i], tabla7Seg[numero][i]);
+  }
+}
+
+void evaluarEstadoTermico(float temp) {
+  float tempF = (temp * 9.0 / 5.0) + 32.0;
+
+  Serial.print("Temp: ");
+  Serial.print(temp);
+  Serial.print(" °C | ");
+  Serial.print(tempF);
+  Serial.print(" °F | Estado: ");
+
+  if (temp < 23.0) {
+    Serial.println("Riesgo por frio");
+    establecerColorRGB(0, 0, 255); // Azul
+    moverServoGrados(chServo, 0); // Cerrado (0°)
+
+  } else if (temp >= 23.0 && temp < 25.0) {
+    Serial.println("Rango seguro");
+    establecerColorRGB(0, 128, 0); // Verde
+    moverServoGrados(chServo, 45); // Medio (45°)
+
+  } else if (temp >= 25.0 && temp < 27.0) {
+    Serial.println("Cerca del limite");
+    establecerColorRGB(255, 60, 0); // Amarillo
+    moverServoGrados(chServo, 45); // Medio (45°)
+
+  } else {
+    Serial.println("Riesgo por calor");
+    establecerColorRGB(255, 0, 0); // Rojo
+    moverServoGrados(chServo, 90); // Abierto (90°)
+  }
+}
