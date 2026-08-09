@@ -1,0 +1,172 @@
+//*****************************************/
+//Universidad del Valle de Guatemala 
+//BE3029 - ELectrónica Digital 2
+//Pablo Gómez - 24412
+//Proyecto No1 - Version 3 
+//*****************************************/
+
+//******************************************/
+// Librerias
+//******************************************/
+#include <Arduino.h>
+#include <stdint.h>
+#include "driver/ledc.h"
+
+//******************************************/
+// Definiciones
+//******************************************/
+#define ADC_VREF_mV 3300.0
+#define ADC_RESOLUTION 4096.0
+
+// Asignacion de Pines
+const int pinAnalogLM35 = 34; // D34 (LM35)
+const int pinBoton      = 32; // D32 (Pushbutton)
+
+// LED RGB
+const int pinRed        = 12; // D12 (Rojo)
+const int pinGreen      = 27; // D27 (Verde)
+const int pinBlue       = 26; // D26 (Azul)
+
+// Servomotor
+const int pinServo      = 4;  // D4 (Servomotor)
+
+// Canales PWM (LEDC)
+const int chRed          = 0;
+const int chGreen        = 1;
+const int chBlue         = 2;
+const int freqRgb        = 5000; 
+const int resolutionRgb  = 8;    
+
+const int chServo        = 3;
+const int freqServo      = 50;   
+const int resolutionServo = 12;  
+
+const int servoMinDuty   = 102; 
+const int servoMaxDuty   = 512; 
+
+//******************************************/
+// Prototipos de funciones
+//******************************************/
+void configurarLEDC();
+void moverServoGrados(int ch, int grados);
+float leerTemperaturaLM35();
+void establecerColorRGB(uint8_t red, uint8_t green, uint8_t blue);
+void evaluarEstadoTermico(float temp);
+
+//******************************************/
+// Variables globales
+//******************************************/
+double adcRaw = 0.0;
+double adcFiltrado = 0.0;
+double alpha = 0.05; 
+
+int estadoBotonAnterior = 1; // Usando int en lugar de bool (1 = HIGH)
+
+//******************************************/
+// ISRs Rutinas de Interrupcion
+//******************************************/
+
+//******************************************/
+// Configuracion
+//******************************************/
+void setup() {
+  Serial.begin(115200);
+
+  // Configuracion de entradas
+  pinMode(pinBoton, INPUT_PULLUP);
+
+  analogSetWidth(12); 
+  
+  configurarLEDC();
+
+  // Lectura e inicializacion del filtro para el LM35
+  int adcValInicial = analogRead(pinAnalogLM35);
+  adcRaw = adcValInicial * (ADC_VREF_mV / ADC_RESOLUTION);
+  adcFiltrado = adcRaw;
+
+  Serial.println("Pines confirmados: LM35 en D34 y Boton en D32.");
+}
+
+//******************************************/
+// Loop Principal
+//******************************************/
+void loop() {
+  int estadoBotonLectura = digitalRead(pinBoton);
+
+  // Evaluacion por flanco de bajada al presionar el boton (PULLUP)
+  if (estadoBotonAnterior == 1 && estadoBotonLectura == 0) {
+    float tempC = leerTemperaturaLM35();
+    evaluarEstadoTermico(tempC);
+  }
+
+  estadoBotonAnterior = estadoBotonLectura;
+}
+
+//******************************************/
+// Otras funciones
+//******************************************/
+void configurarLEDC() {
+  ledcSetup(chRed, freqRgb, resolutionRgb);
+  ledcAttachPin(pinRed, chRed);
+
+  ledcSetup(chGreen, freqRgb, resolutionRgb);
+  ledcAttachPin(pinGreen, chGreen);
+
+  ledcSetup(chBlue, freqRgb, resolutionRgb);
+  ledcAttachPin(pinBlue, chBlue);
+
+  ledcSetup(chServo, freqServo, resolutionServo);
+  ledcAttachPin(pinServo, chServo);
+}
+
+void establecerColorRGB(uint8_t red, uint8_t green, uint8_t blue) {
+  ledcWrite(chRed, red);
+  ledcWrite(chGreen, green);
+  ledcWrite(chBlue, blue);
+}
+
+void moverServoGrados(int ch, int grados) {
+  int dutyCycle = map(grados, 0, 180, servoMinDuty, servoMaxDuty);
+  ledcWrite(ch, dutyCycle);
+}
+
+float leerTemperaturaLM35() {
+  int adcVal = analogRead(pinAnalogLM35);
+  adcRaw = adcVal * (ADC_VREF_mV / ADC_RESOLUTION);
+
+  adcFiltrado = (alpha * adcRaw) + ((1.0 - alpha) * adcFiltrado);
+
+  float tempC = adcFiltrado / 10.0;
+  return tempC;
+}
+
+void evaluarEstadoTermico(float temp) {
+  float tempF = (temp * 9.0 / 5.0) + 32.0;
+
+  Serial.print("Temp: ");
+  Serial.print(temp);
+  Serial.print(" °C | ");
+  Serial.print(tempF);
+  Serial.print(" °F | Estado: ");
+
+  if (temp < 23.0) {
+    Serial.println("Riesgo por frio");
+    establecerColorRGB(0, 0, 255); // Azul
+    moverServoGrados(chServo, 0); // Cerrado (0°)
+
+  } else if (temp >= 23.0 && temp < 25.0) {
+    Serial.println("Rango seguro");
+    establecerColorRGB(0, 128, 0); // Verde
+    moverServoGrados(chServo, 45); // Medio (45°)
+
+  } else if (temp >= 25.0 && temp < 27.0) {
+    Serial.println("Cerca del limite");
+    establecerColorRGB(255, 60, 0); // Amarillo
+    moverServoGrados(chServo, 45); // Medio (45°)
+
+  } else {
+    Serial.println("Riesgo por calor");
+    establecerColorRGB(255, 0, 0); // Rojo
+    moverServoGrados(chServo, 90); // Abierto (90°)
+  }
+}
