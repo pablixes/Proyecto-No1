@@ -1,0 +1,386 @@
+//******************************************/
+// Universidad del Valle de Guatemala 
+// BE3029 - Electrónica Digital 2
+// Pablo Gómez - 24412
+// Proyecto No1 - Version FINAL (Adafruit IO Integrado)
+//******************************************/
+
+//******************************************/
+// Librerias
+//******************************************/
+#include <Arduino.h>
+#include <stdint.h>
+#include "driver/ledc.h"
+
+#include "config.h" // Configuración de Adafruit IO y Wi-Fi
+
+//******************************************/
+// Definiciones
+//******************************************/
+#define ADC_VREF_mV 3300.0
+#define ADC_RESOLUTION 4096.0
+#define IO_LOOP_DELAY 5000 // Delay Adafruit IO en ms (cada 5 segundos)
+
+// Asignación de Pines
+const int pinAnalogLM35 = 34; // D34 (LM35)
+const int pinBoton      = 32; // D32 (Pushbutton)
+
+// LED RGB
+const int pinRed        = 12; // D12 (Rojo)
+const int pinGreen      = 26; // D26 (Verde)
+const int pinBlue       = 25; // D25 (Azul)
+
+// Servomotor
+const int pinServo      = 13; // D13 (Servomotor)
+
+// Control Habilitadores de Displays (Ánodo Común)
+const int pinDisp1      = 4;  // D4  (Decenas)
+const int pinDisp2      = 15; // D15 (Unidades)
+const int pinDisp3      = 18; // D18 (Decimales)
+
+// Bus de Segmentos (a, b, c, d, e, f, g)
+const int pinSegA       = 23; // D23
+const int pinSegB       = 27; // D27 
+const int pinSegC       = 19; // D19
+const int pinSegD       = 21; // D21
+const int pinSegE       = 22; // D22
+const int pinSegF       = 33; // D33
+const int pinSegG       = 14; // D14
+
+// Canales PWM (LEDC)
+const int chRed          = 0;
+const int chGreen        = 1;
+const int chBlue         = 2;
+const int freqRgb        = 5000; 
+const int resolutionRgb  = 8;    
+
+const int chServo        = 3;
+const int freqServo      = 50;   
+const int resolutionServo = 12;  
+
+const int servoMinDuty   = 102; 
+const int servoMaxDuty   = 512; 
+
+// Arreglos de control para el Display de 7 Segmentos
+const int pinesSegmentos[7] = {pinSegA, pinSegB, pinSegC, pinSegD, pinSegE, pinSegF, pinSegG};
+
+// Matriz de patrones para Ánodo Común (0 = Encendido, 1 = Apagado)
+const int tabla7Seg[10][7] = {
+  {0, 0, 0, 0, 0, 0, 1}, // 0
+  {1, 0, 0, 1, 1, 1, 1}, // 1
+  {0, 0, 1, 0, 0, 1, 0}, // 2
+  {0, 0, 0, 0, 1, 1, 0}, // 3
+  {1, 0, 0, 1, 1, 0, 0}, // 4
+  {0, 1, 0, 0, 1, 0, 0}, // 5
+  {0, 1, 0, 0, 0, 0, 0}, // 6
+  {0, 0, 0, 1, 1, 1, 1}, // 7
+  {0, 0, 0, 0, 0, 0, 0}, // 8
+  {0, 0, 0, 0, 1, 0, 0}  // 9
+};
+
+//******************************************/
+// Prototipos de funciones
+//******************************************/
+void configurarLEDC();
+void configurarTimer();
+void moverServoGrados(int ch, int grados);
+float leerTemperaturaLM35();
+void establecerColorRGB(uint8_t red, uint8_t green, uint8_t blue);
+void evaluarEstadoTermico(float temp);
+void actualizarDigitosDisplay(float temp);
+void desplegarNumero(int numero);
+
+// ADAFRUIT IO uno para cada uno de los feeds 
+void handleMessageTemp(AdafruitIO_Data *data);
+void handleMessageServo(AdafruitIO_Data *data);
+
+//******************************************/
+// Variables globales
+//******************************************/
+double adcRaw = 0.0;
+double adcFiltrado = 0.0;
+double alpha = 0.05; 
+
+volatile bool botonPresionado = false;
+unsigned long ultimoDebounce = 0;
+
+// Variables para dígitos del multiplexado
+volatile int digitoDecenas   = 0;
+volatile int digitoUnidades  = 0;
+volatile int digitoDecimales = 0;
+volatile int digitoActual    = 0;
+
+// Ángulo global del servo
+int anguloServoActual = 0;
+
+// Timer de hardware
+hw_timer_t *timerMultiplex = NULL;
+
+unsigned long lastUpdate = 0;
+
+// Feeds de Adafruit IO
+AdafruitIO_Feed *canalTemperatura = io.feed("temperatura"); 
+AdafruitIO_Feed *canalServo       = io.feed("servo"); 
+
+//******************************************/
+// ISRs Rutinas de Interrupción
+//******************************************/
+void IRAM_ATTR ISR_Multiplexado() {
+  digitalWrite(pinDisp1, LOW);
+  digitalWrite(pinDisp2, LOW);
+  digitalWrite(pinDisp3, LOW);
+
+  if (digitoActual == 0) {
+    desplegarNumero(digitoDecenas);
+    digitalWrite(pinDisp1, HIGH);
+    digitoActual = 1;
+
+  } else if (digitoActual == 1) {
+    desplegarNumero(digitoUnidades);
+    digitalWrite(pinDisp2, HIGH);
+    digitoActual = 2;
+
+  } else if (digitoActual == 2) {
+    desplegarNumero(digitoDecimales);
+    digitalWrite(pinDisp3, HIGH);
+    digitoActual = 0;
+  }
+}
+
+void IRAM_ATTR ISR_Boton() {
+  unsigned long tiempoActual = millis();
+  if (tiempoActual - ultimoDebounce > 200) {
+    botonPresionado = true;
+    ultimoDebounce = tiempoActual;
+  }
+}
+
+//******************************************/
+// Configuración
+//******************************************/
+void setup() {
+  Serial.begin(115200);
+
+  // 1. Configuración de Entradas/Salidas Digitales
+  pinMode(pinBoton, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(pinBoton), ISR_Boton, FALLING);
+
+  pinMode(pinDisp1, OUTPUT);
+  pinMode(pinDisp2, OUTPUT);
+  pinMode(pinDisp3, OUTPUT);
+
+  digitalWrite(pinDisp1, LOW);
+  digitalWrite(pinDisp2, LOW);
+  digitalWrite(pinDisp3, LOW);
+
+  for (int i = 0; i < 7; i++) {
+    pinMode(pinesSegmentos[i], OUTPUT);
+    digitalWrite(pinesSegmentos[i], HIGH);
+  }
+
+  analogSetWidth(12); 
+  configurarLEDC();
+
+  // Lectura inicial del sensor
+  int adcValInicial = analogRead(pinAnalogLM35);
+  adcRaw = adcValInicial * (ADC_VREF_mV / ADC_RESOLUTION);
+  adcFiltrado = adcRaw;
+
+  float tempInicial = adcFiltrado / 10.0;
+  actualizarDigitosDisplay(tempInicial);
+  evaluarEstadoTermico(tempInicial); // Establece el color inicial del LED y el Servo
+
+  // 2. Iniciar Timer para Multiplexado
+  configurarTimer();
+
+  // 3. Conexión a Adafruit IO con TIMEOUT
+  Serial.println("Iniciando conexión a Adafruit IO...");
+  io.connect();
+
+  // Asignar Callbacks para recibir datos de los feeds
+  canalTemperatura->onMessage(handleMessageTemp);
+  canalServo->onMessage(handleMessageServo);
+
+  int contadorIntentos = 0;
+  while (io.status() < AIO_CONNECTED && contadorIntentos < 20) { 
+    Serial.print(".");
+    delay(500);
+    contadorIntentos++;
+  }
+
+  Serial.println();
+  if (io.status() >= AIO_CONNECTED) {
+    Serial.println("Conectado exitosamente a Adafruit IO!");
+    Serial.println(io.statusText());
+    
+    // Obtener los últimos datos almacenados en los feeds
+    canalTemperatura->get();
+    canalServo->get();
+  } else {
+    Serial.println("Advertencia: No se pudo conectar a Adafruit IO. Ejecutando en modo local.");
+  }
+}
+
+//******************************************/
+// Loop Principal
+//******************************************/
+void loop() {
+  // Solo procesa red si el sistema se conectó exitosamente
+  if (io.status() >= AIO_CONNECTED) {
+    io.run();
+
+    // Envío periódico cada 5s
+    if (millis() - lastUpdate > IO_LOOP_DELAY) {
+      float tempActual = adcFiltrado / 10.0;
+      
+      Serial.print("Enviando Temp -> ");
+      Serial.println(tempActual);
+      canalTemperatura->save(tempActual);
+
+      Serial.print("Enviando Servo -> ");
+      Serial.println(anguloServoActual);
+      canalServo->save(anguloServoActual);
+
+      lastUpdate = millis();
+    }
+  }
+
+  // Atiende la lectura del botón mediante interrupción
+  if (botonPresionado) {
+    botonPresionado = false;
+    
+    float tempC = leerTemperaturaLM35();
+    actualizarDigitosDisplay(tempC);
+    evaluarEstadoTermico(tempC);
+  }
+}
+
+//******************************************/
+// Otras funciones
+//******************************************/
+void configurarLEDC() {
+  ledcSetup(chRed, freqRgb, resolutionRgb);
+  ledcAttachPin(pinRed, chRed);
+
+  ledcSetup(chGreen, freqRgb, resolutionRgb);
+  ledcAttachPin(pinGreen, chGreen);
+
+  ledcSetup(chBlue, freqRgb, resolutionRgb);
+  ledcAttachPin(pinBlue, chBlue);
+
+  ledcSetup(chServo, freqServo, resolutionServo);
+  ledcAttachPin(pinServo, chServo);
+}
+
+void configurarTimer() {
+  timerMultiplex = timerBegin(0, 80, true);
+  timerAttachInterrupt(timerMultiplex, &ISR_Multiplexado, true);
+  timerAlarmWrite(timerMultiplex, 2000, true);
+  timerAlarmEnable(timerMultiplex);
+}
+
+void establecerColorRGB(uint8_t red, uint8_t green, uint8_t blue) {
+  ledcWrite(chRed, red);
+  ledcWrite(chGreen, green);
+  ledcWrite(chBlue, blue);
+}
+
+void moverServoGrados(int ch, int grados) {
+  int dutyCycle = map(grados, 0, 180, servoMinDuty, servoMaxDuty);
+  ledcWrite(ch, dutyCycle);
+  anguloServoActual = grados;
+}
+
+float leerTemperaturaLM35() {
+  int adcVal = analogRead(pinAnalogLM35);
+  adcRaw = adcVal * (ADC_VREF_mV / ADC_RESOLUTION);
+
+  adcFiltrado = (alpha * adcRaw) + ((1.0 - alpha) * adcFiltrado);
+
+  float tempC = adcFiltrado / 10.0;
+  return tempC;
+}
+
+void descomposicionTemperatura(float temp, int *decenas, int *unidades, int *decimales) {
+  int tempEntera = (int)(temp * 10.0);
+  
+  if (tempEntera < 0) {
+    tempEntera = 0;
+  }
+
+  *decenas   = (tempEntera / 100) % 10;
+  *unidades  = (tempEntera / 10) % 10;
+  *decimales = tempEntera % 10;
+}
+
+void actualizarDigitosDisplay(float temp) {
+  int dec = 0;
+  int uni = 0;
+  int dcm = 0;
+
+  descomposicionTemperatura(temp, &dec, &uni, &dcm);
+
+  digitoDecenas   = dec;
+  digitoUnidades  = uni;
+  digitoDecimales = dcm;
+}
+
+void desplegarNumero(int numero) {
+  if (numero < 0 || numero > 9) {
+    numero = 0;
+  }
+
+  for (int i = 0; i < 7; i++) {
+    digitalWrite(pinesSegmentos[i], tabla7Seg[numero][i]);
+  }
+}
+
+void evaluarEstadoTermico(float temp) {
+  float tempF = (temp * 9.0 / 5.0) + 32.0;
+
+  Serial.print("Temp: ");
+  Serial.print(temp);
+  Serial.print(" °C | ");
+  Serial.print(tempF);
+  Serial.print(" °F | Estado: ");
+
+  if (temp < 23.0) {
+    Serial.println("Riesgo por frio");
+    establecerColorRGB(0, 0, 255); // Azul
+    moverServoGrados(chServo, 0);  // 0°
+
+  } else if (temp >= 23.0 && temp < 25.0) {
+    Serial.println("Rango seguro");
+    establecerColorRGB(0, 128, 0); // Verde
+    moverServoGrados(chServo, 45); // 45°
+
+  } else if (temp >= 25.0 && temp < 27.0) {
+    Serial.println("Cerca del limite");
+    establecerColorRGB(255, 60, 0); // Amarillo
+    moverServoGrados(chServo, 45);  // 45°
+
+  } else {
+    Serial.println("Riesgo por calor");
+    establecerColorRGB(255, 0, 0); // Rojo
+    moverServoGrados(chServo, 90);  // 90°
+  }
+}
+
+// Feed de Temperatura
+void handleMessageTemp(AdafruitIO_Data *data) {
+  Serial.print("Recibido Temp <- ");
+  Serial.println(data->value());
+}
+
+// Feed del Servo (Tambien sirve para mover el servo desde ADAFRUIT)
+void handleMessageServo(AdafruitIO_Data *data) {
+  int nuevoAngulo = data->toInt();
+  Serial.print("Recibido Servo <- ");
+  Serial.print(nuevoAngulo);
+  Serial.println("°");
+
+  // Limita el ángulo entre 0 y 90 grados por seguridad
+  if (nuevoAngulo >= 0 && nuevoAngulo <= 90) {
+    moverServoGrados(chServo, nuevoAngulo);
+  }
+}
